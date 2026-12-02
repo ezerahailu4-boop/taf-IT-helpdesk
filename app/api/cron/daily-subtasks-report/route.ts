@@ -4,7 +4,8 @@ import { requireUser } from "@/lib/auth/getUser";
 import {
   getDailySubtasksReportData,
   buildDailySubtasksPdfBuffer,
-  sendDailySubtasksPdfReport
+  sendDailySubtasksPdfReport,
+  getDailySubtasksReportFilename
 } from "@/lib/reports/dailySubtasksReport";
 import type { DbUser } from "@/types/db";
 
@@ -49,11 +50,15 @@ async function handleReportRequest(req: NextRequest) {
 
   let bodyMode: string | undefined;
   let bodyDate: string | undefined;
+  let bodyFrom: string | undefined;
+  let bodyTo: string | undefined;
   if (req.method === "POST") {
     try {
       const json = await req.json();
       bodyMode = typeof json?.mode === "string" ? json.mode : undefined;
       bodyDate = typeof json?.date === "string" ? json.date : undefined;
+      bodyFrom = typeof json?.from === "string" ? json.from : undefined;
+      bodyTo = typeof json?.to === "string" ? json.to : undefined;
     } catch {
       // Empty POST body is fine
     }
@@ -61,13 +66,15 @@ async function handleReportRequest(req: NextRequest) {
 
   const mode = (req.nextUrl.searchParams.get("mode") || bodyMode || "send").toLowerCase();
   const targetDate = req.nextUrl.searchParams.get("date") || bodyDate || undefined;
+  const fromDate = req.nextUrl.searchParams.get("from") || bodyFrom || targetDate;
+  const toDate = req.nextUrl.searchParams.get("to") || bodyTo || targetDate;
 
   const db = supabaseAdmin();
 
   try {
     if (mode === "preview") {
       const [reportData, adminsRes] = await Promise.all([
-        getDailySubtasksReportData(db, targetDate),
+        getDailySubtasksReportData(db, { fromDate, toDate }),
         db.from("users").select("*").eq("role", "ADMIN").eq("is_active", true)
       ]);
 
@@ -86,9 +93,9 @@ async function handleReportRequest(req: NextRequest) {
     }
 
     if (mode === "download") {
-      const reportData = await getDailySubtasksReportData(db, targetDate);
+      const reportData = await getDailySubtasksReportData(db, { fromDate, toDate });
       const pdfBuffer = buildDailySubtasksPdfBuffer(reportData);
-      const filename = `TAF_Daily_Subtasks_Report_${reportData.reportDate}.pdf`;
+      const filename = getDailySubtasksReportFilename(reportData);
 
       return new NextResponse(new Uint8Array(pdfBuffer), {
         status: 200,
@@ -103,12 +110,17 @@ async function handleReportRequest(req: NextRequest) {
     // Default: "send" -> Build PDF and deliver via Telegram to all active Admins
     const result = await sendDailySubtasksPdfReport(db, {
       targetDate,
+      fromDate,
+      toDate,
       triggeredBy: auth.triggeredBy
     });
 
     return NextResponse.json({
       ok: result.ok,
       reportDate: result.reportData.reportDate,
+      startDate: result.reportData.startDate,
+      endDate: result.reportData.endDate,
+      isRange: result.reportData.isRange,
       prettyDate: result.reportData.prettyDate,
       filename: result.filename,
       completedCount: result.reportData.metrics.totalCompleted,

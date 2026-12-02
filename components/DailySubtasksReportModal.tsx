@@ -7,6 +7,7 @@ interface DailySubtaskPreviewItem {
   id: string;
   title: string;
   dueDate: string;
+  completedDate?: string | null;
   completedTimeLabel: string;
   rolloverLabel: string;
   rolloverDays: number;
@@ -23,6 +24,10 @@ interface DailyReportPreviewResponse {
   adminNames: string[];
   reportData: {
     reportDate: string;
+    startDate?: string;
+    endDate?: string;
+    isRange?: boolean;
+    dayCount?: number;
     prettyDate: string;
     generatedAtEat: string;
     completedItems: DailySubtaskPreviewItem[];
@@ -50,25 +55,33 @@ function getEatDateOffset(daysOffset = 0): string {
   return d.toISOString().slice(0, 10);
 }
 
+function countInclusiveDays(fromYmd: string, toYmd: string): number {
+  const a = new Date(`${fromYmd}T00:00:00Z`).getTime();
+  const b = new Date(`${toYmd}T00:00:00Z`).getTime();
+  if (Number.isNaN(a) || Number.isNaN(b)) return 1;
+  return Math.max(1, Math.round((b - a) / (24 * 60 * 60 * 1000)) + 1);
+}
+
 interface DailySubtasksReportModalProps {
   isOpen: boolean;
   onClose: () => void;
 }
 
 export function DailySubtasksReportModal({ isOpen, onClose }: DailySubtasksReportModalProps) {
-  const [selectedDate, setSelectedDate] = useState<string>(() => getEatDateOffset(0));
+  const [fromDate, setFromDate] = useState<string>(() => getEatDateOffset(0));
+  const [toDate, setToDate] = useState<string>(() => getEatDateOffset(0));
   const [preview, setPreview] = useState<DailyReportPreviewResponse | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [sendingTelegram, setSendingTelegram] = useState(false);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
-  const loadPreview = useCallback(async (dateStr: string) => {
+  const loadPreview = useCallback(async (fromStr: string, toStr: string) => {
     try {
       setLoadingPreview(true);
       setFeedback(null);
       const res = await api<DailyReportPreviewResponse>(
-        `/api/cron/daily-subtasks-report?mode=preview&date=${encodeURIComponent(dateStr)}`
+        `/api/cron/daily-subtasks-report?mode=preview&from=${encodeURIComponent(fromStr)}&to=${encodeURIComponent(toStr)}`
       );
       setPreview(res);
     } catch (err: any) {
@@ -80,11 +93,38 @@ export function DailySubtasksReportModal({ isOpen, onClose }: DailySubtasksRepor
 
   useEffect(() => {
     if (isOpen) {
-      loadPreview(selectedDate);
+      loadPreview(fromDate, toDate);
     }
-  }, [isOpen, selectedDate, loadPreview]);
+  }, [isOpen, fromDate, toDate, loadPreview]);
 
   if (!isOpen) return null;
+
+  const isRange = fromDate !== toDate;
+  const dayCount = countInclusiveDays(fromDate, toDate);
+  const expectedFilename = isRange
+    ? `TAF_Subtasks_Report_${fromDate}_to_${toDate}.pdf`
+    : `TAF_Daily_Subtasks_Report_${fromDate}.pdf`;
+
+  const handleFromDateChange = (nextFrom: string) => {
+    if (!nextFrom) return;
+    setFromDate(nextFrom);
+    if (nextFrom > toDate) {
+      setToDate(nextFrom);
+    }
+  };
+
+  const handleToDateChange = (nextTo: string) => {
+    if (!nextTo) return;
+    setToDate(nextTo);
+    if (nextTo < fromDate) {
+      setFromDate(nextTo);
+    }
+  };
+
+  const applyRangePreset = (nextFrom: string, nextTo: string) => {
+    setFromDate(nextFrom);
+    setToDate(nextTo);
+  };
 
   const handleDownloadPdf = async () => {
     try {
@@ -95,7 +135,7 @@ export function DailySubtasksReportModal({ isOpen, onClose }: DailySubtasksRepor
         typeof window !== "undefined" ? localStorage.getItem("it_helpdesk_demo_role") || "" : "";
 
       const res = await fetch(
-        `/api/cron/daily-subtasks-report?mode=download&date=${encodeURIComponent(selectedDate)}`,
+        `/api/cron/daily-subtasks-report?mode=download&from=${encodeURIComponent(fromDate)}&to=${encodeURIComponent(toDate)}`,
         {
           method: "GET",
           headers: {
@@ -114,7 +154,7 @@ export function DailySubtasksReportModal({ isOpen, onClose }: DailySubtasksRepor
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `TAF_Daily_Subtasks_Report_${selectedDate}.pdf`;
+      a.download = expectedFilename;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -122,7 +162,7 @@ export function DailySubtasksReportModal({ isOpen, onClose }: DailySubtasksRepor
 
       setFeedback({
         type: "success",
-        text: `PDF downloaded: TAF_Daily_Subtasks_Report_${selectedDate}.pdf`
+        text: `PDF downloaded: ${expectedFilename}`
       });
     } catch (err: any) {
       setFeedback({ type: "error", text: err?.message || "PDF download failed." });
@@ -144,7 +184,7 @@ export function DailySubtasksReportModal({ isOpen, onClose }: DailySubtasksRepor
         filename: string;
       }>("/api/cron/daily-subtasks-report", {
         method: "POST",
-        body: JSON.stringify({ mode: "send", date: selectedDate })
+        body: JSON.stringify({ mode: "send", from: fromDate, to: toDate })
       });
 
       if (res.adminsNotified > 0) {
@@ -167,6 +207,8 @@ export function DailySubtasksReportModal({ isOpen, onClose }: DailySubtasksRepor
 
   const todayEat = getEatDateOffset(0);
   const yesterdayEat = getEatDateOffset(-1);
+  const last7FromEat = getEatDateOffset(-6);
+  const monthStartEat = `${todayEat.slice(0, 8)}01`;
   const metrics = preview?.reportData.metrics;
 
   return (
@@ -208,40 +250,88 @@ export function DailySubtasksReportModal({ isOpen, onClose }: DailySubtasksRepor
 
         {/* Body */}
         <div className="p-5 space-y-4 overflow-y-auto flex-1">
-          {/* Date Picker Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-bold text-slate-600 dark:text-slate-300">📅 Report Date (EAT):</span>
-              <input
-                type="date"
-                value={selectedDate}
-                onChange={(e) => setSelectedDate(e.target.value)}
-                className="px-2.5 py-1.5 rounded-xl text-xs font-bold bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white"
-              />
+          {/* Date Range Filter Bar */}
+          <div className="space-y-2.5 p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                  📅 Report Date Range (EAT):
+                </span>
+                {isRange && (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-400/30">
+                    {dayCount} days
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => applyRangePreset(todayEat, todayEat)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                    fromDate === todayEat && toDate === todayEat
+                      ? "bg-indigo-600 text-white shadow-sm"
+                      : "bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-300 dark:hover:bg-slate-600"
+                  }`}
+                >
+                  Today
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyRangePreset(yesterdayEat, yesterdayEat)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                    fromDate === yesterdayEat && toDate === yesterdayEat
+                      ? "bg-indigo-600 text-white shadow-sm"
+                      : "bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-300 dark:hover:bg-slate-600"
+                  }`}
+                >
+                  Yesterday
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyRangePreset(last7FromEat, todayEat)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                    fromDate === last7FromEat && toDate === todayEat
+                      ? "bg-indigo-600 text-white shadow-sm"
+                      : "bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-300 dark:hover:bg-slate-600"
+                  }`}
+                >
+                  Last 7 Days
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyRangePreset(monthStartEat, todayEat)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                    fromDate === monthStartEat && toDate === todayEat && monthStartEat !== todayEat
+                      ? "bg-indigo-600 text-white shadow-sm"
+                      : "bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-300 dark:hover:bg-slate-600"
+                  }`}
+                >
+                  This Month
+                </button>
+              </div>
             </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setSelectedDate(todayEat)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
-                  selectedDate === todayEat
-                    ? "bg-indigo-600 text-white shadow-sm"
-                    : "bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-300"
-                }`}
-              >
-                Today
-              </button>
-              <button
-                type="button"
-                onClick={() => setSelectedDate(yesterdayEat)}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
-                  selectedDate === yesterdayEat
-                    ? "bg-indigo-600 text-white shadow-sm"
-                    : "bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-300"
-                }`}
-              >
-                Yesterday
-              </button>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="flex items-center gap-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl px-2.5 py-1.5">
+                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 shrink-0">From</span>
+                <input
+                  type="date"
+                  value={fromDate}
+                  max={toDate}
+                  onChange={(e) => handleFromDateChange(e.target.value)}
+                  className="w-full text-xs font-bold bg-transparent text-slate-900 dark:text-white focus:outline-none"
+                />
+              </label>
+              <label className="flex items-center gap-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl px-2.5 py-1.5">
+                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 shrink-0">To</span>
+                <input
+                  type="date"
+                  value={toDate}
+                  min={fromDate}
+                  onChange={(e) => handleToDateChange(e.target.value)}
+                  className="w-full text-xs font-bold bg-transparent text-slate-900 dark:text-white focus:outline-none"
+                />
+              </label>
             </div>
           </div>
 
@@ -249,13 +339,17 @@ export function DailySubtasksReportModal({ isOpen, onClose }: DailySubtasksRepor
           {loadingPreview ? (
             <div className="py-10 text-center space-y-2">
               <div className="w-7 h-7 border-3 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto" />
-              <p className="text-xs text-slate-500 font-semibold">Loading daily sub-tasks summary...</p>
+              <p className="text-xs text-slate-500 font-semibold">
+                {isRange ? "Loading sub-tasks summary for selected range..." : "Loading daily sub-tasks summary..."}
+              </p>
             </div>
           ) : preview ? (
             <>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <div className="p-3 rounded-2xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60">
-                  <p className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-400">Completed Today</p>
+                  <p className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-400">
+                    {isRange ? "Completed in Range" : "Completed Today"}
+                  </p>
                   <p className="text-2xl font-black text-emerald-700 dark:text-emerald-300 mt-0.5">
                     {metrics?.totalCompleted ?? 0}
                   </p>
@@ -302,7 +396,9 @@ export function DailySubtasksReportModal({ isOpen, onClose }: DailySubtasksRepor
                     </span>
                   </div>
                   {preview.reportData.completedItems.length === 0 ? (
-                    <p className="text-[11px] text-slate-400 italic py-2">No sub-tasks completed on this date.</p>
+                    <p className="text-[11px] text-slate-400 italic py-2">
+                      {isRange ? "No sub-tasks completed in this date range." : "No sub-tasks completed on this date."}
+                    </p>
                   ) : (
                     <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
                       {preview.reportData.completedItems.map((item) => (
@@ -312,7 +408,11 @@ export function DailySubtasksReportModal({ isOpen, onClose }: DailySubtasksRepor
                         >
                           <p className="font-bold text-slate-800 dark:text-slate-100 line-clamp-1">{item.title}</p>
                           <p className="text-[10px] text-slate-500 dark:text-slate-400 line-clamp-1">
-                            {item.completedByName} • {item.completedTimeLabel} • {item.taskTitle}
+                            {item.completedByName} •{" "}
+                            {isRange && item.completedDate
+                              ? `${item.completedDate} ${item.completedTimeLabel}`
+                              : item.completedTimeLabel}{" "}
+                            • {item.taskTitle}
                           </p>
                         </div>
                       ))}

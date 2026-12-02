@@ -64,6 +64,14 @@ export function formatPrettyDate(yyyyMmDd: string): string {
   return `${weekdays[d.getUTCDay()]}, ${months[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()}`;
 }
 
+export function formatShortPrettyDate(yyyyMmDd: string): string {
+  const parts = yyyyMmDd.split("-").map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return yyyyMmDd;
+  const d = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2], 12, 0, 0));
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return `${months[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()}`;
+}
+
 function daysBetweenDates(earlierYmd: string, laterYmd: string): number {
   const a = new Date(`${earlierYmd}T00:00:00Z`).getTime();
   const b = new Date(`${laterYmd}T00:00:00Z`).getTime();
@@ -203,6 +211,7 @@ export interface DailySubtaskReportItem {
   dueDate: string;
   status: "COMPLETED" | "PENDING";
   completedAt: string | null;
+  completedDate: string | null;
   completedTimeLabel: string;
   rolloverDays: number;
   rolloverLabel: string;
@@ -227,7 +236,11 @@ export interface TechnicianDaySummary {
 }
 
 export interface DailySubtasksReportData {
-  reportDate: string; // YYYY-MM-DD (EAT)
+  reportDate: string; // YYYY-MM-DD (EAT) - equals endDate for range compatibility
+  startDate: string;  // YYYY-MM-DD (EAT)
+  endDate: string;    // YYYY-MM-DD (EAT)
+  isRange: boolean;
+  dayCount: number;
   prettyDate: string;
   generatedAtEat: string;
   adminNames?: string[];
@@ -244,14 +257,41 @@ export interface DailySubtasksReportData {
   technicianSummary: TechnicianDaySummary[];
 }
 
+export function getDailySubtasksReportFilename(
+  data: Pick<DailySubtasksReportData, "reportDate" | "startDate" | "endDate" | "isRange">
+): string {
+  return data.isRange
+    ? `TAF_Subtasks_Report_${data.startDate}_to_${data.endDate}.pdf`
+    : `TAF_Daily_Subtasks_Report_${data.reportDate}.pdf`;
+}
+
 export async function getDailySubtasksReportData(
   db: any,
-  targetDate?: string
+  targetDateOrRange?: string | { fromDate?: string; toDate?: string },
+  endDateArg?: string
 ): Promise<DailySubtasksReportData> {
-  const reportDate =
-    targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate.trim())
-      ? targetDate.trim()
-      : getEatDateString();
+  const isValidYmd = (v?: string): v is string => Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v.trim()));
+
+  const rawFrom =
+    typeof targetDateOrRange === "object" && targetDateOrRange !== null
+      ? targetDateOrRange.fromDate
+      : targetDateOrRange;
+  const rawTo =
+    typeof targetDateOrRange === "object" && targetDateOrRange !== null
+      ? targetDateOrRange.toDate
+      : endDateArg;
+
+  const fallbackDate = getEatDateString();
+  let startDate = isValidYmd(rawFrom) ? rawFrom.trim() : isValidYmd(rawTo) ? rawTo.trim() : fallbackDate;
+  let endDate = isValidYmd(rawTo) ? rawTo.trim() : startDate;
+
+  if (startDate > endDate) {
+    [startDate, endDate] = [endDate, startDate];
+  }
+
+  const reportDate = endDate;
+  const isRange = startDate !== endDate;
+  const dayCount = daysBetweenDates(startDate, endDate) + 1;
 
   const [subtasksRes, tasksRes, usersRes] = await Promise.all([
     db.from("project_subtasks").select("*"),
@@ -295,14 +335,15 @@ export async function getDailySubtasksReportData(
         ? getEatDateString(new Date(s.completed_at))
         : dueDateYmd;
 
-      if (completedDateEat === reportDate) {
+      if (completedDateEat && completedDateEat >= startDate && completedDateEat <= endDate) {
         completedItems.push({
           id: s.id,
           title: s.title,
           description: s.description ?? null,
-          dueDate: dueDateYmd || reportDate,
+          dueDate: dueDateYmd || completedDateEat,
           status: "COMPLETED",
           completedAt: s.completed_at ?? null,
+          completedDate: completedDateEat,
           completedTimeLabel: formatEatTimeOnly(s.completed_at),
           rolloverDays: 0,
           rolloverLabel: "Completed",
@@ -323,8 +364,8 @@ export async function getDailySubtasksReportData(
         task.status === "COMPLETED" ||
         task.status === "CANCELLED" ||
         task.status === "BLOCKED";
-      if (!parentInactive && dueDateYmd && dueDateYmd <= reportDate) {
-        const lagDays = daysBetweenDates(dueDateYmd, reportDate);
+      if (!parentInactive && dueDateYmd && dueDateYmd <= endDate) {
+        const lagDays = daysBetweenDates(dueDateYmd, endDate);
         rolloverItems.push({
           id: s.id,
           title: s.title,
@@ -332,6 +373,7 @@ export async function getDailySubtasksReportData(
           dueDate: dueDateYmd,
           status: "PENDING",
           completedAt: null,
+          completedDate: null,
           completedTimeLabel: "-",
           rolloverDays: lagDays,
           rolloverLabel: lagDays > 0 ? `Roll (+${lagDays}d)` : "Roll to Next Day",
@@ -403,7 +445,13 @@ export async function getDailySubtasksReportData(
 
   return {
     reportDate,
-    prettyDate: formatPrettyDate(reportDate),
+    startDate,
+    endDate,
+    isRange,
+    dayCount,
+    prettyDate: isRange
+      ? `${formatShortPrettyDate(startDate)} – ${formatShortPrettyDate(endDate)}`
+      : formatPrettyDate(startDate),
     generatedAtEat: formatEatDateTime(new Date()),
     adminNames,
     completedItems,
@@ -434,7 +482,9 @@ export function buildDailySubtasksPdfBuffer(data: DailySubtasksReportData): Buff
   const pageHeight = doc.internal.pageSize.getHeight(); // 210
   const marginX = 13;
   const contentWidth = pageWidth - marginX * 2; // 271
-  const docRefId = `TAF-OPS-${data.reportDate.replace(/-/g, "")}`;
+  const docRefId = data.isRange
+    ? `TAF-OPS-${data.startDate.slice(5).replace("-", "")}-${data.endDate.slice(5).replace("-", "")}`
+    : `TAF-OPS-${data.reportDate.replace(/-/g, "")}`;
 
   // Paint soft alabaster canvas helper
   const paintPageCanvas = (startY = 0) => {
@@ -504,35 +554,45 @@ export function buildDailySubtasksPdfBuffer(data: DailySubtasksReportData): Buff
 
   // Title & Metadata Block
   const titleX = logoX + logoSize + 5;
+  const microLabel = data.isRange
+    ? "TAF IT OPERATIONS  /  EXECUTIVE PERIOD BRIEF"
+    : "TAF IT OPERATIONS  /  EXECUTIVE DAILY BRIEF";
   // Micro-label + Doc Ref Pill
   doc.setFont("helvetica", "bold");
   doc.setFontSize(6.5);
   doc.setTextColor(129, 140, 248); // Indigo-400
-  doc.text("TAF IT OPERATIONS  /  EXECUTIVE DAILY BRIEF", titleX, 10.6);
+  doc.text(microLabel, titleX, 10.6);
 
   // Subtle Ref Pill beside micro-label
-  const refPillX = titleX + 60;
+  const refPillX = titleX + doc.getTextWidth(microLabel) + 4;
+  doc.setFont("helvetica", "bold");
+  doc.setFontSize(6.1);
+  const refPillW = Math.max(31, doc.getTextWidth(docRefId) + 6);
   doc.setFillColor(30, 41, 59);
   doc.setDrawColor(71, 85, 105);
   doc.setLineWidth(0.2);
-  doc.roundedRect(refPillX, 7.1, 31, 4.6, 1.4, 1.4, "FD");
-  doc.setFont("helvetica", "bold");
-  doc.setFontSize(6.1);
+  doc.roundedRect(refPillX, 7.1, refPillW, 4.6, 1.4, 1.4, "FD");
   doc.setTextColor(148, 163, 184);
-  doc.text(docRefId, refPillX + 15.5, 10.2, { align: "center" });
+  doc.text(docRefId, refPillX + refPillW / 2, 10.2, { align: "center" });
 
   // Main Headline
   doc.setFont("helvetica", "bold");
   doc.setFontSize(17);
   doc.setTextColor(255, 255, 255);
-  doc.text("Daily Sub-Tasks Execution Report", titleX, 19.3);
+  doc.text(
+    data.isRange ? "Sub-Tasks Execution Report (Custom Range)" : "Daily Sub-Tasks Execution Report",
+    titleX,
+    19.3
+  );
 
   // Crisp Subtitle Line
   doc.setFont("helvetica", "normal");
   doc.setFontSize(8.3);
   doc.setTextColor(148, 163, 184);
   doc.text(
-    `${cleanPdfText(data.prettyDate)}   •   Completed Action Items & Roll for the Next Day   •   5:00 PM EAT Dispatch`,
+    data.isRange
+      ? `${cleanPdfText(data.prettyDate)}   •   ${data.dayCount}-Day Filtered Brief   •   Completed & Pending Rollover Items`
+      : `${cleanPdfText(data.prettyDate)}   •   Completed Action Items & Roll for the Next Day   •   5:00 PM EAT Dispatch`,
     titleX,
     25.8
   );
@@ -644,9 +704,9 @@ export function buildDailySubtasksPdfBuffer(data: DailySubtasksReportData): Buff
     tag: string;
   }> = [
     {
-      label: "COMPLETED TODAY",
+      label: data.isRange ? "COMPLETED IN RANGE" : "COMPLETED TODAY",
       value: String(data.metrics.totalCompleted),
-      detail: "Daily action items closed",
+      detail: data.isRange ? `Closed across ${data.dayCount} days` : "Daily action items closed",
       accent: [5, 150, 105], // Emerald-600
       tint: [236, 253, 245],
       tag: "CLOSED"
@@ -678,7 +738,7 @@ export function buildDailySubtasksPdfBuffer(data: DailySubtasksReportData): Buff
       value: String(data.metrics.activeTechnicians),
       detail:
         data.technicianSummary.length > 0
-          ? `Of ${data.technicianSummary.length} assigned today`
+          ? `Of ${data.technicianSummary.length} ${data.isRange ? "in period" : "assigned today"}`
           : "Technicians closing tasks",
       accent: [2, 132, 199], // Sky-600
       tint: [240, 249, 255],
@@ -1022,7 +1082,9 @@ export function buildDailySubtasksPdfBuffer(data: DailySubtasksReportData): Buff
     cursorY,
     "COMPLETED SUB-TASKS",
     `${data.metrics.totalCompleted} CLOSED`,
-    `Daily action items completed on ${data.reportDate}`,
+    data.isRange
+      ? `Action items completed from ${data.startDate} to ${data.endDate}`
+      : `Daily action items completed on ${data.reportDate}`,
     [5, 150, 105],
     [209, 250, 229],
     [6, 95, 70],
@@ -1038,7 +1100,9 @@ export function buildDailySubtasksPdfBuffer(data: DailySubtasksReportData): Buff
     doc.setFontSize(8.4);
     doc.setTextColor(100, 116, 139);
     doc.text(
-      `No daily sub-tasks were marked completed on ${data.prettyDate}.`,
+      data.isRange
+        ? `No sub-tasks were marked completed from ${data.startDate} to ${data.endDate}.`
+        : `No daily sub-tasks were marked completed on ${data.prettyDate}.`,
       pageWidth / 2,
       cursorY + 8.3,
       { align: "center" }
@@ -1058,7 +1122,9 @@ export function buildDailySubtasksPdfBuffer(data: DailySubtasksReportData): Buff
       "", // custom Priority Pill + Parent Goal
       "", // custom Avatar + Technician Name
       item.dueDate,
-      item.completedTimeLabel,
+      data.isRange && item.completedDate
+        ? `${item.completedDate}\n${item.completedTimeLabel}`
+        : item.completedTimeLabel,
       "" // custom Progress Bar
     ]);
 
@@ -1159,7 +1225,9 @@ export function buildDailySubtasksPdfBuffer(data: DailySubtasksReportData): Buff
     cursorY,
     "ROLL FOR THE NEXT DAY",
     `${data.metrics.totalRollover} ROLLING OVER`,
-    "Unfinished daily sub-tasks queued for tomorrow's morning standup",
+    data.isRange
+      ? `Unfinished sub-tasks due on or before ${data.endDate}`
+      : "Unfinished daily sub-tasks queued for tomorrow's morning standup",
     [217, 119, 6],
     [254, 243, 199],
     [146, 64, 14],
@@ -1175,7 +1243,9 @@ export function buildDailySubtasksPdfBuffer(data: DailySubtasksReportData): Buff
     doc.setFontSize(8.4);
     doc.setTextColor(6, 95, 70);
     doc.text(
-      "All scheduled daily sub-tasks were closed today. Zero items rolling over to tomorrow.",
+      data.isRange
+        ? `Zero pending sub-tasks due on or before ${data.endDate}.`
+        : "All scheduled daily sub-tasks were closed today. Zero items rolling over to tomorrow.",
       pageWidth / 2,
       cursorY + 8.3,
       { align: "center" }
@@ -1404,10 +1474,10 @@ export function buildDailySubtasksTelegramCaption(data: DailySubtasksReportData)
     data.metrics.totalActionable > 0 ? `${data.metrics.completionRate}%` : "N/A";
 
   return (
-    `📊 <b>DAILY SUB-TASKS REPORT (PDF)</b>\n` +
+    `📊 <b>${data.isRange ? `SUB-TASKS REPORT (${data.dayCount} DAYS)` : "DAILY SUB-TASKS REPORT (PDF)"}</b>\n` +
     `━━━━━━━━━━━━━━━━━━\n` +
-    `📅 <b>Date:</b> <code>${data.reportDate}</code> (${data.prettyDate})\n` +
-    `✅ <b>Completed Today:</b> <b>${data.metrics.totalCompleted}</b>\n` +
+    `📅 <b>${data.isRange ? "Period" : "Date"}:</b> <code>${data.isRange ? `${data.startDate} to ${data.endDate}` : data.reportDate}</code> (${data.prettyDate})\n` +
+    `✅ <b>${data.isRange ? "Completed in Range" : "Completed Today"}:</b> <b>${data.metrics.totalCompleted}</b>\n` +
     `🔁 <b>Roll for the Next Day:</b> <b>${data.metrics.totalRollover}</b>\n` +
     `📈 <b>Execution Rate:</b> <b>${rateText}</b>\n` +
     `🏗 <b>Projects Progressed:</b> <b>${data.metrics.projectsProgressed}</b>\n` +
@@ -1420,13 +1490,18 @@ export async function sendDailySubtasksPdfReport(
   db: any,
   opts: {
     targetDate?: string;
+    fromDate?: string;
+    toDate?: string;
     singleChatId?: number | string;
     triggeredBy?: string;
   } = {}
 ) {
-  const reportData = await getDailySubtasksReportData(db, opts.targetDate);
+  const reportData = await getDailySubtasksReportData(db, {
+    fromDate: opts.fromDate ?? opts.targetDate,
+    toDate: opts.toDate ?? opts.targetDate
+  });
   const pdfBuffer = buildDailySubtasksPdfBuffer(reportData);
-  const filename = `TAF_Daily_Subtasks_Report_${reportData.reportDate}.pdf`;
+  const filename = getDailySubtasksReportFilename(reportData);
   const caption = buildDailySubtasksTelegramCaption(reportData);
   const buttons = [[miniAppButton("📋 Open Project Tasks", "/admin/tasks")]];
   // Groups don't support web_app buttons — use a regular URL button instead
